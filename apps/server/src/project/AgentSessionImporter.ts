@@ -488,6 +488,59 @@ const make = Effect.gen(function* () {
     return { importedCount, skippedCount } satisfies AgentSessionImportResult;
   });
 
+  const readNativeHistoryMessages = Effect.fn("readNativeHistoryMessagesV2")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly workspaceRoot: string;
+    readonly thread: OrchestrationV2AppThread;
+    readonly providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>;
+  }) {
+    const providerThread = input.providerThreads.find(
+      (candidate) => candidate.appThreadId === input.threadId && candidate.nativeThreadRef !== null,
+    );
+    const nativeThreadId = providerThread?.nativeThreadRef?.nativeId;
+    if (providerThread === undefined || nativeThreadId == null) return null;
+    const providerSessionId = yield* idAllocator.allocate.providerSession({
+      providerInstanceId: providerThread.providerInstanceId,
+      threadId: input.threadId,
+    });
+    // The registry admits this open against sign-in changes, like any other open.
+    const adapter = yield* registry.get(input.thread.modelSelection.instanceId);
+    const snapshot = yield* adapter
+      .openSession({
+        threadId: input.threadId,
+        providerSessionId,
+        modelSelection: input.thread.modelSelection,
+        runtimePolicy: {
+          runtimeMode: input.thread.runtimeMode,
+          interactionMode: input.thread.interactionMode,
+          cwd: input.thread.worktreePath ?? input.workspaceRoot,
+        },
+        initialNativeThreadId: nativeThreadId,
+        ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
+          ? {}
+          : {
+              initialProviderItemIdentityVersion: providerThread.nativeMetadata.itemIdentityVersion,
+            }),
+      })
+      .pipe(
+        Effect.flatMap((session) => session.readThreadSnapshot({ providerThread })),
+        Effect.timeout(NATIVE_HISTORY_READ_TIMEOUT),
+        Effect.scoped,
+      );
+    const reasoningIds = new Set(snapshot.reasoningMessageIds);
+    return snapshot.messages.flatMap((message) =>
+      (message.role === "user" || message.role === "assistant") && message.text.trim() !== ""
+        ? [
+            {
+              role: reasoningIds.has(message.id) ? ("reasoning" as const) : message.role,
+              text: message.text,
+              createdAt: DateTime.formatIso(message.createdAt),
+            },
+          ]
+        : [],
+    );
+  });
+
   /**
    * Loading a native session replays its history only into the adapter's own
    * snapshot, so copy that snapshot into the thread as run-less history. The
@@ -536,57 +589,81 @@ const make = Effect.gen(function* () {
       );
     const records = yield* pendingThread;
     if (records === null) return 0;
-    const { thread, providerThreads } = records;
-    const providerThread = providerThreads.find(
-      (candidate) => candidate.appThreadId === input.threadId && candidate.nativeThreadRef !== null,
-    );
-    const nativeThreadId = providerThread?.nativeThreadRef?.nativeId;
-    if (providerThread === undefined || nativeThreadId == null) return 0;
-    const providerSessionId = yield* idAllocator.allocate.providerSession({
-      providerInstanceId: providerThread.providerInstanceId,
+    const messages = yield* readNativeHistoryMessages({
       threadId: input.threadId,
+      workspaceRoot: input.workspaceRoot,
+      thread: records.thread,
+      providerThreads: records.providerThreads,
     });
-    // The registry admits this open against sign-in changes, like any other open.
-    const adapter = yield* registry.get(thread.modelSelection.instanceId);
-    const snapshot = yield* adapter
-      .openSession({
-        threadId: input.threadId,
-        providerSessionId,
-        modelSelection: thread.modelSelection,
-        runtimePolicy: {
-          runtimeMode: thread.runtimeMode,
-          interactionMode: thread.interactionMode,
-          cwd: thread.worktreePath ?? input.workspaceRoot,
-        },
-        initialNativeThreadId: nativeThreadId,
-        ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
-          ? {}
-          : {
-              initialProviderItemIdentityVersion: providerThread.nativeMetadata.itemIdentityVersion,
-            }),
-      })
-      .pipe(
-        Effect.flatMap((session) => session.readThreadSnapshot({ providerThread })),
-        Effect.timeout(NATIVE_HISTORY_READ_TIMEOUT),
-        Effect.scoped,
-      );
-    const reasoningIds = new Set(snapshot.reasoningMessageIds);
-    const messages = snapshot.messages.flatMap((message) =>
-      (message.role === "user" || message.role === "assistant") && message.text.trim() !== ""
-        ? [
-            {
-              role: reasoningIds.has(message.id) ? ("reasoning" as const) : message.role,
-              text: message.text,
-              createdAt: DateTime.formatIso(message.createdAt),
-            },
-          ]
-        : [],
-    );
+    if (messages === null) return 0;
     // Loading the session can take a while, and the thread is usable meanwhile.
     return yield* commit(messages);
   });
 
-  return { importRecentAgentThreads, importNativeHistory };
+  /**
+   * Incrementally appends newly arrived messages from a native session to an
+   * already-imported thread that has no local T3 runs yet.
+   */
+  const syncNativeHistory = Effect.fn("syncNativeHistoryV2")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly workspaceRoot: string;
+  }) {
+    const records = yield* orchestrator.getThreadRecords(input.threadId, [
+      "providerThreads",
+      "runs",
+    ]);
+    if (records.runs.length > 0) return 0;
+    const messages = yield* readNativeHistoryMessages({
+      threadId: input.threadId,
+      workspaceRoot: input.workspaceRoot,
+      thread: records.thread,
+      providerThreads: records.providerThreads,
+    });
+    if (messages === null || messages.length === 0) return 0;
+
+    const itemPrefix = `${IMPORT_EVENT_PREFIX}:turn-item:${input.threadId}:`;
+    return yield* threadCommands.withLock(
+      input.threadId,
+      Effect.gen(function* () {
+        const current = yield* orchestrator.getThreadRecords(input.threadId, ["runs", "turnItems"]);
+        if (current.runs.length > 0) return 0;
+        let maxImportedIndex = -1;
+        for (const item of current.turnItems) {
+          if (item.runId !== null) continue;
+          const id = String(item.id);
+          if (!id.startsWith(itemPrefix)) continue;
+          const parsed = Number.parseInt(id.slice(itemPrefix.length), 10);
+          if (Number.isInteger(parsed) && parsed > maxImportedIndex) {
+            maxImportedIndex = parsed;
+          }
+        }
+        const startIndex = maxImportedIndex + 1;
+        if (messages.length <= startIndex) return 0;
+        const delta = messages.slice(startIndex);
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            ...delta.flatMap((message, offset) =>
+              messageEvents({ threadId: input.threadId, index: startIndex + offset, message }),
+            ),
+            {
+              id: EventId.make(
+                `${IMPORT_EVENT_PREFIX}:thread:${input.threadId}:native-history-sync:${messages.length}`,
+              ),
+              type: "thread.metadata-updated",
+              threadId: input.threadId,
+              providerInstanceId: current.thread.providerInstanceId,
+              occurredAt: now,
+              payload: { ...current.thread, historyOrigin: "v1_import", updatedAt: now },
+            },
+          ],
+        });
+        return delta.length;
+      }),
+    );
+  });
+
+  return { importRecentAgentThreads, importNativeHistory, syncNativeHistory };
 });
 
 type AgentSessionImporterShape = Effect.Success<typeof make>;

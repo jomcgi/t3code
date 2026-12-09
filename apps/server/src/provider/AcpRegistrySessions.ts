@@ -184,7 +184,25 @@ const make = Effect.gen(function* () {
         historyOrigin: existing.historyOrigin,
         hasRun: existing.latestRunId !== null,
       });
-      if (!repairing) return { threadId, imported: false } as const;
+      if (!repairing) {
+        if (input.refresh === true && existing.latestRunId === null) {
+          const appendedCount = yield* agentSessionImporter
+            .syncNativeHistory({ threadId, workspaceRoot })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new AcpRegistryOperationError({
+                    reason: "session_import_failed",
+                    message: "Could not refresh the ACP session history.",
+                    threadId,
+                    cause,
+                  }),
+              ),
+            );
+          return { threadId, imported: false, appendedCount } as const;
+        }
+        return { threadId, imported: false } as const;
+      }
       yield* agentSessionImporter.importNativeHistory({ threadId, workspaceRoot }).pipe(
         Effect.mapError(
           (cause) =>

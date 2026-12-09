@@ -196,12 +196,16 @@ export const AcpRegistryImportSessionInput = Schema.Struct({
   updatedAt: Schema.optionalKey(
     Schema.NullOr(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
   ),
+  /** When true, re-reads an already imported run-less thread and appends newly arrived native messages. */
+  refresh: Schema.optionalKey(Schema.Boolean),
 });
 export type AcpRegistryImportSessionInput = typeof AcpRegistryImportSessionInput.Type;
 
 export const AcpRegistryImportSessionResult = Schema.Struct({
   threadId: ThreadId,
   imported: Schema.Boolean,
+  /** Number of newly appended messages when `refresh: true` synced additional native history. */
+  appendedCount: Schema.optionalKey(Schema.Number),
 });
 export type AcpRegistryImportSessionResult = typeof AcpRegistryImportSessionResult.Type;
 

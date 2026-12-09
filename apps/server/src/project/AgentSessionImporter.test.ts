@@ -282,6 +282,7 @@ const makeImporter = Effect.fn(function* (
   return {
     run: importer.importRecentAgentThreads({ projectId }),
     importNativeHistory: importer.importNativeHistory,
+    syncNativeHistory: importer.syncNativeHistory,
     published,
   };
 });
@@ -931,5 +932,111 @@ it.effect("imports under a policy ceiling in the project's default, kept under t
     expect(Option.getOrThrow(yield* runtimes.getByThreadId({ threadId })).runtimeMode).toBe(
       "auto-accept-edits",
     );
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("appends newly arrived native messages on syncNativeHistory without duplicating", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const source = candidate(CODEX_MODEL_SELECTION, "native-history-sync");
+    const threadId = yield* seedOwner(source);
+    const replayed = (role: "user" | "assistant", text: string) => ({
+      createdBy: role === "user" ? ("user" as const) : ("system" as const),
+      creationSource: "provider" as const,
+      id: MessageId.make(`replayed:${text}`),
+      threadId,
+      runId: null,
+      nodeId: null,
+      role,
+      text,
+      attachments: [],
+      streaming: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+    let currentMessages = [
+      replayed("user", "Initial prompt"),
+      replayed("assistant", "Working on it"),
+    ];
+    let reasoningIds: ReadonlyArray<MessageId> = [];
+    const adapter = {
+      openSession: () =>
+        Effect.succeed({
+          readThreadSnapshot: ({ providerThread }) =>
+            Effect.succeed({
+              providerThread,
+              providerTurns: [],
+              runtimeRequests: [],
+              reasoningMessageIds: reasoningIds,
+              messages: currentMessages,
+            }),
+        } as Pick<ProviderAdapter.ProviderAdapterV2SessionRuntime, "readThreadSnapshot">),
+    } as unknown as ProviderAdapter.ProviderAdapterV2["Service"];
+    const importer = yield* makeImporter([], Effect.void, () => Effect.succeed(adapter));
+
+    expect(
+      yield* importer.importNativeHistory({ threadId, workspaceRoot: "/workspace/project" }),
+    ).toBe(2);
+    expect(
+      yield* importer.syncNativeHistory({ threadId, workspaceRoot: "/workspace/project" }),
+    ).toBe(0);
+
+    currentMessages = [
+      ...currentMessages,
+      replayed("assistant", "Checking tests"),
+      replayed("assistant", "All tests pass"),
+    ];
+    reasoningIds = [MessageId.make("replayed:Checking tests")];
+
+    expect(
+      yield* importer.syncNativeHistory({ threadId, workspaceRoot: "/workspace/project" }),
+    ).toBe(2);
+    expect(
+      yield* importer.syncNativeHistory({ threadId, workspaceRoot: "/workspace/project" }),
+    ).toBe(0);
+
+    const page = yield* projections.getTimelinePage(threadId, { view: "activity", limit: 10 });
+    expect(
+      page.items.map(({ item }) => [item.type, item.runId, "text" in item ? item.text : undefined]),
+    ).toEqual([
+      ["user_message", null, "Initial prompt"],
+      ["assistant_message", null, "Working on it"],
+      ["reasoning", null, "Checking tests"],
+      ["assistant_message", null, "All tests pass"],
+    ]);
+
+    // Once a local run exists, syncNativeHistory stops appending.
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`${threadId}:run`),
+          type: "run.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: RunId.make(`${threadId}:run`),
+            threadId,
+            ordinal: 1,
+            providerInstanceId: CODEX_MODEL_SELECTION.instanceId,
+            modelSelection: CODEX_MODEL_SELECTION,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`${threadId}:prompt`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "queued",
+            requestedAt: now,
+            startedAt: null,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        },
+      ],
+    });
+    currentMessages = [...currentMessages, replayed("assistant", "After local run")];
+    expect(
+      yield* importer.syncNativeHistory({ threadId, workspaceRoot: "/workspace/project" }),
+    ).toBe(0);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
